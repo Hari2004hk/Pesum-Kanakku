@@ -168,10 +168,15 @@ async function callGeminiModel(model, system, contents) {
         ...(v.thinking ? { thinkingConfig: v.thinking } : {}),
       },
     }
-    const out = await geminiOnce(model, body)
+    let out = await geminiOnce(model, body)
+    if (out.status === 503 || out.status === 500) { // busy: one quick retry, then next model
+      await new Promise(r => setTimeout(r, 600))
+      out = await geminiOnce(model, body)
+      if (out.status === 503 || out.status === 500) throw Object.assign(new Error(`${model} busy (${out.status})`), { next: true })
+    }
     if (out.status === 400) { lastErr = `${model} (${v.key}): ${out.error}`; continue }
     if (out.status === 404) throw Object.assign(new Error(`model ${model} not found`), { next: true })
-    if (out.status === 429) throw new Error('Gemini free limit reached for this minute – wait 30 seconds')
+    if (out.status === 429) throw Object.assign(new Error('Gemini free limit reached for this minute – wait 30 seconds'), { next: true })
     if (out.status !== 200) throw new Error(`gemini ${out.status}: ${out.error}`)
     if (out.finish === 'MAX_TOKENS' && !/}\s*$/.test(out.text.trim())) { lastErr = 'reply cut off'; continue }
     goodVariant[model] = v.key
@@ -185,7 +190,7 @@ async function callGemini(system, messages) {
   const list = process.env.GEMINI_MODEL ? [process.env.GEMINI_MODEL] : (modelCache?.list?.length ? modelCache.list : ['gemini-2.5-flash'])
   const contents = messages.map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.text }] }))
   let lastErr
-  for (const model of list.slice(0, 3)) {
+  for (const model of list.slice(0, 4)) {
     const t0 = Date.now()
     try {
       const text = await callGeminiModel(model, system, contents)
@@ -196,7 +201,7 @@ async function callGemini(system, messages) {
       lastErr = e
       const slow = e?.name === 'AbortError' || /abort/i.test(String(e?.message))
       if (!(slow || e.next)) throw e
-      console.log(`[AI] ${model} too slow/unavailable, trying next model`)
+      console.log(`[AI] ${model} too slow/busy/unavailable, trying next model`)
     }
   }
   throw lastErr
