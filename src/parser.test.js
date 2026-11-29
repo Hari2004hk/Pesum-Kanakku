@@ -31,6 +31,8 @@ check('expiry query', parse('என்ன expire ஆக போகுது', tod
 check('summary', parse('இன்றைய summary', today), { action: 'summary' })
 check('empty', parse('', today), { action: 'unknown' })
 
+check('qty not money', parse('Kumar 2 kilo sugar credit', today), { action: 'credit', customer: 'kumar', amount: null })
+check('qty and money', parse('Kumar 2 kilo sugar 120 credit', today), { action: 'credit', amount: 120 })
 const customers = [{ id: 1, name: 'Murugan', nick: 'Bus stand' }, { id: 2, name: 'Selvi' }, { id: 3, name: 'Ravi' }]
 const m1 = matchCustomers('முருகன்', customers); check('tamil→english match', { n: m1.length, id: m1[0]?.id }, { n: 1, id: 1 })
 const m2 = matchCustomers('muruga', customers); check('fuzzy match', { n: m2.length }, { n: 1 })

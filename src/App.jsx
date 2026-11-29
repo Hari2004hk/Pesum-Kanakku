@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { parse, parseNumberOnly, parseYesNo, matchCustomers, normalize, resolveDay, nameKey } from './parser.js'
 import { load, save, resetData, uid, balanceOf, customerRows, stockRows, OVERDUE_DAYS } from './store.js'
-import { listen, speak, speechSupported } from './speech.js'
+import { listen, speak, stopSpeaking, speechSupported } from './speech.js'
 
 const rs = n => `₹${Math.round(n).toLocaleString('en-IN')}`
 const ta = n => `${Math.round(n)} ரூபாய்`
@@ -18,26 +18,24 @@ function waLink(phone, text) {
   return `https://wa.me/${p}?text=${encodeURIComponent(text)}`
 }
 
-// Ask Claude (via /api/parse) first; fall back to the built-in rules.
-async function understand(text) {
-  try {
-    const ctrl = new AbortController()
-    const timer = setTimeout(() => ctrl.abort(), 4000)
-    const r = await fetch('/api/parse', {
-      method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ text }), signal: ctrl.signal,
-    })
-    clearTimeout(timer)
-    if (r.ok) {
-      const j = await r.json()
-      if (j && j.action) {
-        if (j.expiry) j.expiry = new Date(j.expiry + 'T00:00:00')
-        j.source = 'ai'
-        return j
-      }
-    }
-  } catch { /* offline or no key – use rules */ }
+// Offline understanding (no AI key): built-in Tamil/Tanglish/English rules.
+function understandOffline(text) {
   return { ...parse(text), source: 'rules' }
+}
+
+// Snapshot of the shop data sent to the AI brain with every question.
+function snapshot(data) {
+  const rows = customerRows(data), stock = stockRows(data)
+  const name = id => data.customers.find(c => c.id === id)?.name || '?'
+  const recent = [...data.txns].sort((x, y) => y.ts - x.ts).slice(0, 8)
+    .map(t => `${new Date(t.ts).toLocaleDateString('en-IN')}: ${name(t.cid)} ${t.type} ₹${t.amount}${t.item ? ' (' + t.item + ')' : ''}`)
+  return {
+    shop: data.shopName || 'எங்க கடை',
+    today: new Date().toLocaleDateString('en-CA'),
+    customers: rows.map(r => ({ name: r.name, nick: r.nick, balance: r.balance, days: r.days, phone: !!r.phone })),
+    stock: stock.map(s => ({ product: s.product, qty: s.qty, expiry: s.expiry, left: s.left })),
+    recent,
+  }
 }
 
 export default function App() {
@@ -57,11 +55,22 @@ export default function App() {
   const [fails, setFails] = useState(0)
   const [source, setSource] = useState('')
   const recRef = useRef(null)
+  const dataRef = useRef(data); dataRef.current = data
+  const historyRef = useRef([]) // conversation for the AI brain
+  const [handsFree, setHandsFree] = useState(false)
+  const handsFreeRef = useRef(false); handsFreeRef.current = handsFree
+  const [micLang, setMicLang] = useState('ta-IN')
+  const viaVoice = useRef(false) // was the last question spoken (not typed)?
+  const autoListen = useRef(false)
+  const [aiDownUntil, setAiDownUntil] = useState(0) // AI unreachable → offline brain for a while
+  const [aiAsk, setAiAsk] = useState(false) // AI is waiting for a yes/no or answer
+  const [reminders, setReminders] = useState([]) // WhatsApp reminder buttons shown in chat
   const undoTimer = useRef(null)
 
   useEffect(() => { save(data) }, [data])
   const [aiOn, setAiOn] = useState(null)
   useEffect(() => { fetch('/api/status').then(r => r.json()).then(j => setAiOn(!!j.ai)).catch(() => setAiOn(false)) }, [])
+  const [aiError, setAiError] = useState('')
 
   const rows = customerRows(data)
   const owing = rows.filter(r => r.balance > 0)
@@ -71,9 +80,18 @@ export default function App() {
   const expiringSoon = stock.filter(s => s.left <= 3)
   const monthStart = new Date().getDate() <= 5
 
-  function say(text) {
-    setReply(text); speak(text); setLog(l => [...l.slice(-5), { who: 'app', text }])
+  function say(text, { ask = false } = {}) {
+    setReply(text); setLog(l => [...l.slice(-7), { who: 'app', text }])
+    historyRef.current = [...historyRef.current, { role: 'assistant', text }].slice(-12)
     setToast(true); clearTimeout(toastTimer.current); toastTimer.current = setTimeout(() => setToast(false), 5000)
+    setPhase('speaking')
+    speak(text, {
+      onEnd: () => {
+        setPhase(ph => (ph === 'speaking' ? 'idle' : ph))
+        // Hands-free: keep the conversation going without touching the phone
+        if (handsFreeRef.current || (ask && viaVoice.current)) setTimeout(() => startListening(true), 250)
+      },
+    })
   }
 
   function commit(next, text, undoData) {
@@ -244,41 +262,153 @@ export default function App() {
 
   async function handleText(text) {
     if (!text || !text.trim()) { setFails(f => f + 1); return say(NOT_HEARD) }
+    stopSpeaking()
     setHeard(text)
-    setLog(l => [...l.slice(-5), { who: 'me', text }])
+    setLog(l => [...l.slice(-7), { who: 'me', text }])
+    historyRef.current = [...historyRef.current, { role: 'user', text }].slice(-12)
+    if (aiOn && Date.now() > aiDownUntil) return askAI(text)
     if (pending) return handlePending(text)
-    setPhase('thinking')
-    const p = await understand(text)
-    setPhase('idle')
-    setSource(p.source)
+    const p = understandOffline(text)
+    setSource('rules')
     p.transcript = text
     if (!p.action || p.action === 'unknown' || (p.confidence ?? 1) < 0.5) return answer({ action: 'unknown' })
     answer(p)
   }
 
-  function micTap() {
-    if (phase === 'listening') { recRef.current?.stop(); return }
+  // ---------- AI brain ----------
+  async function askAI(text) {
+    setPhase('thinking'); setAiError(''); setReminders([]); setAiAsk(false)
+    try {
+      const ctrl = new AbortController()
+      const timer = setTimeout(() => ctrl.abort(), 18000)
+      const r = await fetch('/api/chat', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, signal: ctrl.signal,
+        body: JSON.stringify({ messages: historyRef.current, state: snapshot(dataRef.current) }),
+      })
+      clearTimeout(timer)
+      const j = await r.json().catch(() => ({}))
+      if (!r.ok) throw new Error(j.message || j.error || 'AI error ' + r.status)
+      setSource('ai')
+      const result = applyActions(j.actions || [], text)
+      const asksQuestion = /\?\s*$/.test(j.reply || '')
+      // For money/stock changes the app speaks the exact saved numbers itself
+      const spoken = result.msgs.length
+        ? [...result.msgs, asksQuestion ? j.reply : ''].filter(Boolean).join(' ')
+        : (j.reply || 'சரி')
+      setAiAsk(asksQuestion && !result.msgs.length)
+      say(spoken, { ask: asksQuestion })
+    } catch (e) {
+      const msg = e.name === 'AbortError' ? 'AI took too long' : String(e.message || e)
+      setAiError(msg)
+      setPending(null)
+      if (/limit/i.test(msg)) { setPhase('idle'); return say('ஒரு நிமிஷம் பொறுங்க, AI-க்கு அதிக கேள்விகள் போயிடுச்சு. 30 வினாடி கழிச்சு சொல்லுங்க.') }
+      // AI not reachable: use the built-in offline brain right away, and keep using it for 3 minutes
+      setAiDownUntil(Date.now() + 3 * 60 * 1000)
+      setSource('rules')
+      const p = understandOffline(text); p.transcript = text
+      if (!p.action || p.action === 'unknown' || (p.confidence ?? 1) < 0.5) return answer({ action: 'unknown' })
+      answer(p)
+    }
+  }
+
+  // Apply the AI's actions to the shop data. Returns spoken confirmations.
+  function applyActions(actions, transcript) {
+    let d = dataRef.current
+    const before = d
+    const msgs = [], labels = [], rems = []
+    let gotoTab = null
+    const findCust = (name) => {
+      const m = matchCustomers(name || '', d.customers)
+      if (m.length === 1) return m[0]
+      if (m.length > 1) return m.find(c => normalize(c.name) === normalize(name)) || null
+      return null
+    }
+    const addCust = (name, nick = '', phone = '') => {
+      const c = { id: uid(), name: cap(String(name).trim()), nick: nick || '', phone: (phone || '').replace(/\D/g, '') }
+      d = { ...d, customers: [...d.customers, c] }
+      return c
+    }
+    for (const a of actions) {
+      if (!a || typeof a !== 'object') continue
+      if (a.type === 'add_customer' && a.name) {
+        if (!findCust(a.name)) { addCust(a.name, a.nick, a.phone); labels.push(`${cap(a.name)} (new)`) }
+      } else if (a.type === 'update_customer') {
+        const c = findCust(a.customer)
+        if (c) {
+          d = { ...d, customers: d.customers.map(x => x.id === c.id ? { ...x, nick: a.nick ?? x.nick, phone: a.phone ? String(a.phone).replace(/\D/g, '') : x.phone } : x) }
+          msgs.push(`${c.name} விவரம் update ஆச்சு.`)
+        }
+      } else if ((a.type === 'credit' || a.type === 'payment') && a.customer && Number(a.amount) > 0) {
+        const c = findCust(a.customer) || addCust(a.customer)
+        const amount = Math.round(Number(a.amount))
+        d = { ...d, txns: [...d.txns, { id: uid(), cid: c.id, type: a.type, amount, item: a.item || null, ts: Date.now(), transcript }] }
+        const bal = balanceOf(d, c.id)
+        const who = c.nick ? `${c.nick} ${c.name}` : c.name
+        msgs.push(a.type === 'credit'
+          ? `${who}-க்கு ${ta(amount)} கடன் சேர்த்தாச்சு. மொத்தம் ${ta(bal)}.`
+          : bal > 0 ? `${who} ${ta(amount)} கொடுத்தாங்க. இன்னும் ${ta(bal)} பாக்கி.` : `${who} ${ta(amount)} கொடுத்தாங்க. கணக்கு முடிஞ்சது!`)
+        labels.push(`${who} ${a.type === 'credit' ? 'கடன்' : 'வரவு'} ${rs(amount)}`)
+      } else if (a.type === 'add_stock' && a.product) {
+        const exp = /^\d{4}-\d{2}-\d{2}$/.test(a.expiry || '') ? a.expiry : null
+        if (exp) {
+          d = { ...d, stock: [...d.stock, { id: uid(), product: cap(a.product), qty: a.qty || null, expiry: exp, status: 'active' }] }
+          msgs.push(`${cap(a.product)}${a.qty ? ' ' + a.qty : ''} சேர்த்தாச்சு. Expiry ${fmtDate(exp + 'T00:00:00')}.`)
+          labels.push(`${cap(a.product)} stock`)
+        }
+      } else if (a.type === 'stock_out' && a.product) {
+        const n = nameKey(a.product)
+        const s = d.stock.find(x => x.status === 'active' && (nameKey(x.product).includes(n) || n.includes(nameKey(x.product))))
+        if (s) { d = { ...d, stock: d.stock.map(x => x.id === s.id ? { ...x, status: 'done' } : x) }; msgs.push(`${s.product} முடிஞ்சதுன்னு குறிச்சாச்சு.`); labels.push(`${s.product} done`) }
+      } else if (a.type === 'remind' && a.customer) {
+        const c = findCust(a.customer)
+        if (c) rems.push(c.id)
+      } else if (a.type === 'show' && ['home', 'customers', 'stock'].includes(a.tab)) {
+        gotoTab = a.tab
+      }
+    }
+    if (d !== before) {
+      setData(d)
+      clearTimeout(undoTimer.current)
+      setUndo({ before, label: labels.join(', ') || 'last change' })
+      undoTimer.current = setTimeout(() => setUndo(null), 10000)
+    }
+    if (rems.length) setReminders(rems)
+    if (gotoTab) setTab(gotoTab)
+    return { msgs }
+  }
+
+  function startListening(auto = false) {
+    autoListen.current = auto
     if (!speechSupported()) return say('இந்த browser-ல voice வேலை செய்யாது. Google Chrome-ல திறங்க.')
-    window.speechSynthesis?.cancel()
+    stopSpeaking()
     setInterim('')
     setPhase('listening')
     recRef.current = listen({
-      lang: 'ta-IN',
+      lang: micLang,
       onInterim: setInterim,
-      onResult: (t) => handleText(t),
+      onResult: (t) => { viaVoice.current = true; handleText(t) },
       onError: (err) => {
         setPhase('idle')
+        if (autoListen.current && err !== 'no-speech') return // stay quiet if an automatic listen fails
         if (err === 'not-allowed') say('மைக் அனுமதி கொடுங்க (browser-ல Allow அழுத்துங்க)')
         else if (err === 'network') say('இன்டர்நெட் இல்ல. Voice-க்கு இன்டர்நெட் வேணும், அதுவரை type பண்ணுங்க.')
-        else if (err === 'no-speech') say(NOT_HEARD)
+        else if (err === 'no-speech' && !handsFreeRef.current) say(NOT_HEARD)
+        else if (err === 'no-speech') setHandsFree(false) // silence ends hands-free mode
       },
       onEnd: (t) => { setPhase(ph => (ph === 'listening' ? 'idle' : ph)); if (!t) setInterim('') },
     })
   }
 
+  function micTap() {
+    if (phase === 'listening') { recRef.current?.stop(); return }
+    if (phase === 'speaking') { stopSpeaking(); setPhase('idle') }
+    startListening()
+  }
+
   function submitTyped(e) {
     e.preventDefault()
     const t = typed; setTyped('')
+    viaVoice.current = false
     handleText(t)
   }
 
@@ -294,6 +424,7 @@ export default function App() {
     setData({ ...data, customers: data.customers.map(x => x.id === c.id ? { ...x, nick: nick.trim(), phone: (phone ?? c.phone).trim() } : x) })
   }
 
+  const aiActive = aiOn && Date.now() > aiDownUntil
   const shop = data.shopName || 'எங்க கடை'
   const hour = new Date().getHours()
   const greet = hour < 12 ? 'காலை வணக்கம்' : hour < 17 ? 'மதிய வணக்கம்' : 'மாலை வணக்கம்'
@@ -304,6 +435,8 @@ export default function App() {
     { icon: '📦', label: 'Stock சேர்', text: 'Aavin curd 20 packet expiry 30' },
     { icon: '❓', label: 'யார் தரல?', text: 'யார் யார் காசு தரல' },
     { icon: '⏰', label: 'Expiry என்ன?', text: 'என்ன expire ஆக போகுது' },
+    { icon: '💡', label: 'Business tip', text: 'விற்பனையை அதிகரிக்க என்ன பண்ணலாம்?' },
+    { icon: '📊', label: 'இன்றைய நிலவரம்', text: 'இன்னைக்கு கடை நிலவரம் சொல்லு' },
   ]
   const COLORS = ['#e8f5ee', '#fff1e0', '#e8f0fe', '#fce8f0', '#efe8fd', '#e6f7f7']
   const INK = ['#0f6b3c', '#b25b00', '#1a56c4', '#b0255e', '#5b2bb5', '#0b7474']
@@ -312,8 +445,8 @@ export default function App() {
 
   const micButton = (small) => (
     <button className={'mic ' + phase + (small ? ' fab' : '')} onClick={micTap} aria-label="Speak">
-      <span className="mic-icon">{phase === 'listening' ? '■' : phase === 'thinking' ? '⏳' : '🎤'}</span>
-      {!small && <span className="mic-text">{phase === 'listening' ? 'கேக்குறேன்… பேசுங்க' : phase === 'thinking' ? 'புரிஞ்சுக்கிறேன்…' : 'தொட்டு பேசுங்க'}</span>}
+      <span className="mic-icon">{phase === 'listening' ? '■' : phase === 'thinking' ? '⏳' : phase === 'speaking' ? '🔊' : '🎤'}</span>
+      {!small && <span className="mic-text">{phase === 'listening' ? 'கேக்குறேன்… பேசுங்க' : phase === 'thinking' ? 'யோசிக்கிறேன்…' : phase === 'speaking' ? 'பேசுறேன்… (தொட்டா நிறுத்தும்)' : 'தொட்டு பேசுங்க'}</span>}
     </button>
   )
 
@@ -323,6 +456,7 @@ export default function App() {
         <div>
           <div className="greet">{greet} 👋</div>
           <button className="shop" onClick={setShop}>{shop} ✏️</button>
+          <span className={'ai-badge ' + (aiActive ? 'on' : 'off')} onClick={() => setTab('help')}>{aiOn === null ? '…' : aiActive ? '✨ AI உதவியாளர் ON' : aiOn ? '⚡ Offline (AI connect ஆகல)' : '⚡ Offline mode'}</span>
           <div className="date">{todayStr}</div>
         </div>
         <button className="pill-btn" onClick={() => say(summaryText())}>🔊<span>இன்றைய<br />நிலவரம்</span></button>
@@ -348,6 +482,15 @@ export default function App() {
         <section className="voice">
           {micButton(false)}
           {phase === 'listening' && <div className="interim">{interim ? `“${interim}”` : 'பேசுங்க…'}</div>}
+          <div className="toggles">
+            <button className={'toggle ' + (handsFree ? 'on' : '')} onClick={() => { const v = !handsFree; setHandsFree(v); if (v && phase === 'idle') startListening() }}>
+              {handsFree ? '🔁 உரையாடல் mode ON' : '🔁 உரையாடல் mode'}
+            </button>
+            <button className="toggle" onClick={() => setMicLang(l => (l === 'ta-IN' ? 'en-IN' : 'ta-IN'))}>
+              🗣 {micLang === 'ta-IN' ? 'தமிழ்' : 'English'}
+            </button>
+          </div>
+          {handsFree && <div className="small">பதில் சொன்னதும் தானா கேக்கும் – கை தேவையில்ல. அமைதியா இருந்தா நின்னுடும்.</div>}
         </section>
 
         <section className="chat">
@@ -355,13 +498,29 @@ export default function App() {
             <div className="bubble app">வணக்கம்! 🙏 மைக்கை தொட்டு தமிழில் பேசுங்க. கீழே உள்ள உதாரணங்களை தொட்டும் பார்க்கலாம்.</div>
           )}
           {log.map((m, i) => <div key={i} className={'bubble ' + m.who}>{m.who === 'me' ? '🗣 ' : ''}{m.text}</div>)}
-          {source && log.length > 0 && <div className="src">{source === 'ai' ? '✨ AI' : '⚡ offline'}</div>}
-          {pending?.need === 'choose' && (
+          {phase === 'thinking' && <div className="bubble app typing"><span /><span /><span /></div>}
+          {source && log.length > 0 && phase !== 'thinking' && <div className="src">{source === 'ai' ? '✨ AI' : '⚡ offline'}</div>}
+          {aiError && tab === 'home' && <div className="src err">AI error: {aiError.slice(0, 240)}</div>}
+          {reminders.length > 0 && (
+            <div className="choices">{reminders.map(id => {
+              const c = data.customers.find(x => x.id === id); if (!c) return null
+              const bal = balanceOf(data, id)
+              const msg = `வணக்கம் ${c.name}, ${shop}-ல உங்க பாக்கி ${ta(bal)}. வசதி இருக்கும்போது கொடுங்க. நன்றி 🙏`
+              return <a key={id} className="act wa" href={waLink(c.phone, msg)} target="_blank" rel="noreferrer">💬 {c.name}-க்கு WhatsApp அனுப்பு</a>
+            })}</div>
+          )}
+          {!aiActive && pending?.need === 'choose' && (
             <div className="choices">{pending.options.map(o => (
               <button key={o.id} onClick={() => { const p = pending.p; setPending(null); afterCustomer(p, o) }}>{o.nick ? `${o.nick} ${o.name}` : o.name} · {rs(balanceOf(data, o.id))}</button>
             ))}</div>
           )}
-          {(pending?.need === 'confirm' || pending?.need === 'new_customer') && (
+          {aiActive && aiAsk && phase !== 'thinking' && (
+            <div className="choices">
+              <button className="yes" onClick={() => { viaVoice.current = false; handleText('ஆமாம்') }}>✔ ஆமாம்</button>
+              <button className="no" onClick={() => { viaVoice.current = false; handleText('இல்ல') }}>✖ இல்ல</button>
+            </div>
+          )}
+          {!aiActive && (pending?.need === 'confirm' || pending?.need === 'new_customer') && (
             <div className="choices">
               <button className="yes" onClick={() => handlePending('ஆமாம்')}>✔ ஆமாம்</button>
               <button className="no" onClick={() => handlePending('இல்ல')}>✖ இல்ல</button>
@@ -374,7 +533,7 @@ export default function App() {
           <div className="sec-title">இப்படி சொல்லலாம் (தொட்டு try பண்ணுங்க)</div>
           <div className="chips">
             {EXAMPLES.map(e => (
-              <button key={e.label} className="chip" onClick={() => handleText(e.text)}>
+              <button key={e.label} className="chip" onClick={() => { viaVoice.current = false; handleText(e.text) }}>
                 <span className="chip-ico">{e.icon}</span>
                 <span><b>{e.label}</b><small>“{e.text}”</small></span>
               </button>
@@ -469,7 +628,17 @@ export default function App() {
             <b>🛡 பாதுகாப்பு</b>
             <div>₹1,000-க்கு மேல் இருந்தால் “சரியா?” என்று கேட்கும் · புது customer-ஐ உறுதி செய்யும் · ஒவ்வொரு entry-க்கும் 10 வினாடி Undo · புரியலைன்னா திரும்ப கேட்கும்</div>
           </div>
-          <div className="small center">{aiOn === null ? '' : aiOn ? '✨ AI understanding: ON' : '⚡ AI key not set – built-in offline understanding (all features work)'}</div>
+          <div className="help-card">
+            <b>{aiOn ? '✨ AI உதவியாளர்: ON' : '⚡ AI key not set'}</b>
+            <div>{aiOn
+              ? 'எதை வேணும்னாலும் கேளுங்க – கணக்கு, stock, business tips, பொது கேள்விகள். “உரையாடல் mode” ON பண்ணா கை தேவையில்லாம பேசலாம்.'
+              : 'AI இல்லாமலும் கடன், வரவு, expiry, கேள்விகள் எல்லாம் வேலை செய்யும். ChatGPT மாதிரி பேச: project folder-ல .env file-ல GEMINI_API_KEY சேர்த்து restart பண்ணுங்க.'}</div>
+          </div>
+          {aiOn && <button className="act" onClick={async () => {
+            setAiError('சோதிக்கிறேன்…')
+            try { const j = await (await fetch('/api/status?check=1')).json(); setAiError(JSON.stringify({ model: j.model, ...j.test })) } catch (e) { setAiError(String(e)) }
+          }}>🩺 AI சோதனை (test)</button>}
+          {aiOn && aiError && <div className="small" style={{ wordBreak: 'break-all' }}>{aiError}</div>}
           <button className="link center" onClick={() => { if (window.confirm('Sample data-வுக்கு reset பண்ணலாமா?')) setData(resetData()) }}>Reset sample data</button>
         </section>
       )}

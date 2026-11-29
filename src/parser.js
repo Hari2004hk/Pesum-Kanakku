@@ -75,7 +75,10 @@ function findAmount(toks) {
     const prev = toks[i - 1] || ''
     if (RUPEE.some(r => next.startsWith(r) || prev === r) || /ரூபாய்|rs|rupees/.test(toks[i])) return { amount: n, idx: i, nums }
   }
-  const last = nums[nums.length - 1]
+  // a number followed by a unit (2 kilo, 3 packet) is a quantity, not money
+  const money = nums.filter(({ i }) => !UNITS.some(u => (toks[i + 1] || '').startsWith(u)))
+  if (!money.length) return { amount: null, nums }
+  const last = money[money.length - 1]
   return { amount: last.n, idx: last.i, nums }
 }
 

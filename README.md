@@ -48,21 +48,35 @@ If the app isn't sure, it asks again. It never saves a guess.
 - Two people with the same name are told apart by nickname (tap a customer to add a nickname or WhatsApp number).
 - Every entry has a 10-second **Undo** button.
 
+## AI assistant (ChatGPT-style, in Tamil)
+
+With a key, Pesum Kanakku becomes a full voice assistant: ask anything in Tamil or English and it answers aloud. It also records credit, payments and stock when you ask it to.
+
+1. Get a **free** Gemini key at https://aistudio.google.com/apikey (or use a Claude key).
+2. Copy `.env.example` to `.env` and paste the key: `GEMINI_API_KEY=...`
+3. Restart (`npm run dev`, or `docker compose up --build`).
+4. On Vercel: Project → Settings → Environment Variables → add `GEMINI_API_KEY`, then Redeploy.
+
+Without a key the app still starts. It shows "AI key not set" and uses its built-in offline understanding for credit, payments, expiry and questions.
+
+**🔁 உரையாடல் mode (hands-free):** after each reply the app listens again by itself, so the shopkeeper never has to touch the phone. Silence ends the mode.
+
+**Tamil voice everywhere:** if the device has no Tamil voice (most Windows laptops), replies are spoken through `/api/tts`.
+
 ## How it works
 
 ```
-Mic (Chrome Web Speech, ta-IN) → text
-  → understand: /api/parse (Claude, optional) or built-in rules (src/parser.js, works offline)
-  → save in the browser (localStorage)
-  → reply on screen + Tamil voice (speechSynthesis)
+🎤 Chrome Web Speech (ta-IN / en-IN) → text
+  → /api/chat: AI brain (Gemini or Claude) gets the conversation + live shop data
+      → returns {reply, actions[]}: credit, payment, add_customer, add_stock, stock_out, remind, show
+  → app applies the actions, saves on the device, and speaks the exact new balance
+  → 🔊 Tamil voice reply (device voice, or /api/tts)
+No key / no internet → built-in rule parser (src/parser.js) keeps the shop working.
 ```
 
-- `src/parser.js`: understands Tamil script, Tanglish, English and Tamil number words; matches முருகன் = Murugan
-- `src/App.jsx`: screens, follow-up questions, undo, WhatsApp reminders and offers
+- `api/_brain.js`: the AI brain (system prompt, Gemini/Claude, model fallback, Tamil TTS proxy)
+- `api/_node.js`: runs the same API in Vite dev, `server.js` (Docker) and Vercel
+- `src/App.jsx`: screens, conversation, actions, undo, WhatsApp reminders and offers
+- `src/speech.js`: voice in/out, hands-free listening
+- `src/parser.js`: offline Tamil/Tanglish understanding (26 tests: `npm test`)
 - `src/store.js`: data and sample customers/stock
-- `api/parse.js`: optional AI understanding on Vercel. Add `ANTHROPIC_API_KEY` in Vercel → Settings → Environment Variables. **Never put the key in the code.**
-
-## Put it online (live link)
-1. Push this folder to a GitHub repository.
-2. On vercel.com: Add New → Project → pick the repo → Deploy.
-3. (Optional) Add `ANTHROPIC_API_KEY` in Vercel settings and redeploy to switch on AI understanding.
