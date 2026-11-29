@@ -280,7 +280,7 @@ export default function App() {
     setPhase('thinking'); setAiError(''); setReminders([]); setAiAsk(false)
     try {
       const ctrl = new AbortController()
-      const timer = setTimeout(() => ctrl.abort(), 18000)
+      const timer = setTimeout(() => ctrl.abort(), 30000)
       const r = await fetch('/api/chat', {
         method: 'POST', headers: { 'content-type': 'application/json' }, signal: ctrl.signal,
         body: JSON.stringify({ messages: historyRef.current, state: snapshot(dataRef.current) }),

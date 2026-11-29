@@ -82,6 +82,7 @@ let modelCache = null // { name, at }
 async function pickGeminiModel() {
   if (process.env.GEMINI_MODEL) return process.env.GEMINI_MODEL
   if (modelCache && Date.now() - modelCache.at < 6 * 3600e3) return modelCache.name
+  modelCache = null
   const r = await fetchT(`https://generativelanguage.googleapis.com/v1beta/models?pageSize=200`, { headers: { 'x-goog-api-key': process.env.GEMINI_API_KEY } }, 7000)
   if (!r.ok) throw new Error(`gemini key check failed ${r.status}: ${(await r.text()).slice(0, 200)}`)
   const j = await r.json()
@@ -90,10 +91,14 @@ async function pickGeminiModel() {
     .map(m => m.name.replace('models/', ''))
     .filter(n => /^gemini-[\d.]+-flash/.test(n) && !/(lite|tts|image|live|audio|thinking|exp|8b)/.test(n))
   const ver = n => parseFloat((n.match(/^gemini-([\d.]+)/) || [])[1] || 0)
-  // newest stable flash first (avoid -preview if a stable one exists)
+  // Speed matters more than size for a shopkeeper: prefer the fast 2.5 Flash (thinking can be switched off),
+  // then Flash-Lite, then newer Flash models.
+  const all = (j.models || []).map(m => m.name.replace('models/', ''))
+  const prefer = ['gemini-2.5-flash', 'gemini-2.5-flash-lite'].filter(n => all.includes(n))
   names.sort((a, b) => ver(b) - ver(a) || (a.includes('preview') - b.includes('preview')) || a.length - b.length)
-  const name = names[0] || 'gemini-2.5-flash'
-  modelCache = { name, at: Date.now() }
+  const list = [...new Set([...prefer, ...names])]
+  const name = list[0] || 'gemini-2.5-flash'
+  modelCache = { name, list, at: Date.now() }
   console.log(`[AI] using model ${name}`)
   return name
 }
@@ -131,7 +136,7 @@ async function geminiOnce(model, body) {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
     body: JSON.stringify(body),
-  }, 15000)
+  }, 12000)
   if (!r.ok) return { status: r.status, error: (await r.text()).slice(0, 300) }
   const j = await r.json()
   const cand = j.candidates?.[0]
@@ -140,26 +145,24 @@ async function geminiOnce(model, body) {
 }
 
 // Remember which settings this model accepts, so only the very first call can be slower.
-let goodVariant = null
-async function callGemini(system, messages) {
-  const model = await pickGeminiModel()
-  const contents = messages.map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.text }] }))
+let goodVariant = {}
+async function callGeminiModel(model, system, contents) {
   const fastThinking = /^gemini-2\./.test(model) ? { thinkingBudget: 0 } : { thinkingLevel: 'low' }
   const variants = [
     { key: 'fast+schema', thinking: fastThinking, schema: true },
     { key: 'schema', thinking: null, schema: true },
     { key: 'plain', thinking: null, schema: false },
   ]
-  const order = goodVariant ? [variants.find(v => v.key === goodVariant), ...variants.filter(v => v.key !== goodVariant)] : variants
+  const gv = goodVariant[model]
+  const order = gv ? [variants.find(v => v.key === gv), ...variants.filter(v => v.key !== gv)] : variants
   let lastErr = ''
-  const t0 = Date.now()
   for (const v of order) {
     const body = {
       systemInstruction: { parts: [{ text: system }] },
       contents,
       generationConfig: {
         temperature: 0.3,
-        maxOutputTokens: 2048,
+        maxOutputTokens: 1500,
         responseMimeType: 'application/json',
         ...(v.schema ? { responseSchema: REPLY_SCHEMA } : {}),
         ...(v.thinking ? { thinkingConfig: v.thinking } : {}),
@@ -167,15 +170,36 @@ async function callGemini(system, messages) {
     }
     const out = await geminiOnce(model, body)
     if (out.status === 400) { lastErr = `${model} (${v.key}): ${out.error}`; continue }
-    if (out.status === 404) { modelCache = null; throw new Error(`model ${model} not found`) }
+    if (out.status === 404) throw Object.assign(new Error(`model ${model} not found`), { next: true })
     if (out.status === 429) throw new Error('Gemini free limit reached for this minute – wait 30 seconds')
     if (out.status !== 200) throw new Error(`gemini ${out.status}: ${out.error}`)
     if (out.finish === 'MAX_TOKENS' && !/}\s*$/.test(out.text.trim())) { lastErr = 'reply cut off'; continue }
-    goodVariant = v.key
-    console.log(`[AI] reply in ${Date.now() - t0} ms (${model}, ${v.key})`)
+    goodVariant[model] = v.key
     return out.text
   }
   throw new Error('gemini: ' + lastErr)
+}
+
+async function callGemini(system, messages) {
+  await pickGeminiModel()
+  const list = process.env.GEMINI_MODEL ? [process.env.GEMINI_MODEL] : (modelCache?.list?.length ? modelCache.list : ['gemini-2.5-flash'])
+  const contents = messages.map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.text }] }))
+  let lastErr
+  for (const model of list.slice(0, 3)) {
+    const t0 = Date.now()
+    try {
+      const text = await callGeminiModel(model, system, contents)
+      console.log(`[AI] reply in ${Date.now() - t0} ms (${model})`)
+      if (modelCache && modelCache.list[0] !== model) modelCache.list = [model, ...modelCache.list.filter(m => m !== model)] // remember the fast one
+      return text
+    } catch (e) {
+      lastErr = e
+      const slow = e?.name === 'AbortError' || /abort/i.test(String(e?.message))
+      if (!(slow || e.next)) throw e
+      console.log(`[AI] ${model} too slow/unavailable, trying next model`)
+    }
+  }
+  throw lastErr
 }
 
 async function callClaude(system, messages) {
@@ -249,6 +273,7 @@ export async function statusHandler(req, res) {
   if (provider === 'gemini' && new URL(req.url || '/', 'http://x').searchParams.get('check')) {
     try {
       out.model = await pickGeminiModel()
+      out.models = modelCache?.list?.slice(0, 3)
       const t0 = Date.now()
       const raw = await callGemini(systemPrompt({ today: new Date().toISOString().slice(0, 10) }), [{ role: 'user', text: 'வணக்கம்' }])
       out.test = { ok: parseJsonReply(raw).ok, ms: Date.now() - t0, reply: parseJsonReply(raw).reply }
